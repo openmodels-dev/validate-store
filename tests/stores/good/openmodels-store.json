@@ -1,0 +1,68 @@
+{
+  "schema": "openmodels-store/1",
+  "name": "my-store",
+  "owner": {
+    "name": "Your name or organization",
+    "url": "https://github.com/your-account"
+  },
+  "description": "Models saved with openmodels",
+  "models": [
+    {
+      "name": "example-pls",
+      "description": "Example: PLS regression on synthetic NIR spectra, 9000-4000 cm-1. Replace it with your own.",
+      "license": "CC0-1.0",
+      "keywords": [
+        "example",
+        "nir",
+        "pls"
+      ],
+      "tags": {
+        "latest": "1.0.0"
+      },
+      "versions": [
+        {
+          "version": "1.0.0",
+          "url": "models/example-pls/1.0.0/model.json",
+          "format": "json",
+          "format_version": 4.2,
+          "size": 46972,
+          "fingerprint": {
+            "algorithm": "sha256",
+            "value": "f80ccf2ab594e9c7da7485edf9e15843e424cbd3d7663e92c6d8ac9ac82edf8d"
+          },
+          "signature": {
+            "fitted": true,
+            "inputs": {
+              "n_features": 101,
+              "axis": {
+                "first": 9000.0,
+                "last": 4000.0
+              }
+            },
+            "outputs": {
+              "task": "regression",
+              "methods": [
+                "predict",
+                "transform",
+                "inverse_transform"
+              ]
+            }
+          },
+          "verification": {
+            "rows": 3,
+            "methods": [
+              "inverse_transform",
+              "predict",
+              "transform"
+            ],
+            "rtol": 1e-07
+          },
+          "packages": {
+            "sklearn": "1.9.1"
+          },
+          "published": "2026-12-16"
+        }
+      ]
+    }
+  ]
+}

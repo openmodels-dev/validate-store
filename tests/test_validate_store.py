@@ -1,0 +1,314 @@
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import pytest
+
+import validate_store as vs
+
+STORES = Path(__file__).parent / "stores"
+
+GIT_ENV = {
+    "GIT_AUTHOR_NAME": "test",
+    "GIT_AUTHOR_EMAIL": "test@example.com",
+    "GIT_COMMITTER_NAME": "test",
+    "GIT_COMMITTER_EMAIL": "test@example.com",
+}
+
+
+@pytest.fixture(autouse=True)
+def _git_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+    for key, value in GIT_ENV.items():
+        monkeypatch.setenv(key, value)
+
+
+def git(cwd: Path, *args: str) -> str:
+    done = subprocess.run(
+        ["git", *args], cwd=cwd, capture_output=True, text=True, check=True
+    )
+    return done.stdout.strip()
+
+
+def store(tmp_path: Path, name: str, repo: bool = False) -> Path:
+    root = tmp_path / name
+    shutil.copytree(STORES / name, root)
+    if repo:
+        git(root, "init", "-q", "-b", "main")
+        git(root, "add", ".")
+        git(root, "commit", "-q", "-m", "store")
+    return root
+
+
+def entry(version: str = "1.0.0", **extra: Any) -> Dict[str, Any]:
+    found: Dict[str, Any] = {
+        "version": version,
+        "url": f"models/m/{version}/model.json",
+    }
+    found.update(extra)
+    return found
+
+
+def catalog(*versions: Dict[str, Any], license: Optional[str] = "MIT") -> vs.Catalog:
+    model: Dict[str, Any] = {"name": "m", "versions": list(versions)}
+    if license:
+        model["license"] = license
+    return {"name": "s", "models": [model]}
+
+
+# --- settings and parsing --------------------------------------------------------------------
+
+
+def test_settings_from_env_defaults_and_lists() -> None:
+    settings = vs.Settings.from_env(
+        {"VS_ESTIMATORS": "a:b\n\n  c:d  \n", "VS_VERIFY": "false"}
+    )
+    assert settings.directory == Path(".")
+    assert settings.estimators == ["a:b", "c:d"]
+    assert settings.verify is False
+    assert settings.mode == "check"
+    assert settings.max_verification_rows == 100
+
+
+@pytest.mark.parametrize(
+    "env",
+    [{"VS_MODE": "write"}, {"VS_VERIFY": "maybe"}, {"VS_WARN_SIZE_MB": "lots"}],
+)
+def test_settings_refuse_bad_values(env: Dict[str, str]) -> None:
+    with pytest.raises(vs.ActionError):
+        vs.Settings.from_env(env)
+
+
+def test_parse_index_output() -> None:
+    stderr = "note: a.json: no license\nproblem: b.json: refused\nnoise\n"
+    assert vs.parse_index_output(1, stderr) == (
+        ["b.json: refused"],
+        ["a.json: no license"],
+    )
+
+
+def test_parse_index_output_keeps_an_error_without_problem_lines() -> None:
+    problems, _ = vs.parse_index_output(2, "openmodels store index: bad store.toml\n")
+    assert problems == ["openmodels store index: bad store.toml"]
+
+
+# --- catalogs and limits ---------------------------------------------------------------------
+
+
+def test_diff_catalogs() -> None:
+    old = catalog(entry("1.0.0", size=1), entry("0.9.0", size=1))
+    new = catalog(entry("1.1.0", size=1), entry("1.0.0", size=2))
+    changes = [(c.kind, c.version) for c in vs.diff_catalogs(old, new)]
+    assert changes == [("new", "1.1.0"), ("changed", "1.0.0"), ("removed", "0.9.0")]
+    assert vs.diff_catalogs(new, new) == []
+    assert [c.kind for c in vs.diff_catalogs(None, new)] == ["new", "new"]
+
+
+def test_limits() -> None:
+    settings = vs.Settings(Path("."), warn_size_mb=1, max_verification_rows=5)
+    big = entry("1.0.0", size=2 * 1024 * 1024, verification={"rows": 6})
+    huge = entry("2.0.0", size=vs.GITHUB_FILE_LIMIT + 1)
+    asset = entry("3.0.0", size=vs.GITHUB_FILE_LIMIT + 1)
+    asset["url"] = "https://github.com/o/r/releases/download/v3/model.json"
+    new = catalog(big, huge, asset, license=None)
+    problems, warnings = vs.check_limits(new, vs.diff_catalogs(None, new), settings)
+    assert any("no license" in p for p in problems)
+    assert any("m 1.0.0: 6 verification rows" in p for p in problems)
+    assert any("m 2.0.0" in p and "100 MB" in p for p in problems)
+    assert not any("3.0.0" in p for p in problems + warnings)
+    assert warnings == [
+        "m 1.0.0: 2.0 MB in the repository; large files are better published as "
+        "release assets"
+    ]
+
+
+def test_limits_only_for_changed_versions_and_license_optional() -> None:
+    settings = vs.Settings(Path("."), max_verification_rows=1, require_license=False)
+    same = catalog(entry(verification={"rows": 9}), license=None)
+    assert vs.check_limits(same, [], settings) == ([], [])
+
+
+def test_base_sha() -> None:
+    pr = {"pull_request": {"base": {"sha": "abc"}, "number": 3}}
+    assert vs.base_sha("pull_request", pr) == "abc"
+    assert vs.base_sha("push", {"before": "def"}) == "def"
+    assert vs.base_sha("push", {"before": "0" * 40}) is None
+    assert vs.base_sha("workflow_dispatch", {}) is None
+
+
+# --- the check, against real stores -------------------------------------------------------
+
+
+def test_good_store_passes(tmp_path: Path) -> None:
+    root = store(tmp_path, "good")
+    report = vs.check_store(vs.Settings(root))
+    assert report.ok, report.problems
+    assert report.built and report.up_to_date
+    assert report.changes == []  # compared with the committed catalog
+
+
+def test_changes_are_against_the_base_branch(tmp_path: Path) -> None:
+    root = store(tmp_path, "good", repo=True)
+    base = git(root, "rev-parse", "HEAD")
+    toml = root / "store.toml"
+    toml.write_text(
+        toml.read_text("utf-8").replace("Replace it with your own.", "Changed."),
+        "utf-8",
+    )
+    assert vs.check_store(vs.Settings(root)).ok is False  # out of date
+    subprocess.run(vs.openmodels_command() + ["store", "index", str(root)], check=True)
+    git(root, "commit", "-q", "-am", "describe")
+    event = {"pull_request": {"base": {"sha": base}, "number": 1}}
+    report = vs.check_store(vs.Settings(root), "pull_request", event)
+    assert report.ok, report.problems
+    # A description isn't part of a version entry: no version changed.
+    assert report.changes == []
+
+
+def test_new_store_lists_every_version_as_new(tmp_path: Path) -> None:
+    root = store(tmp_path, "good", repo=True)
+    (root / vs.CATALOG_FILE).unlink()
+    git(root, "commit", "-q", "-am", "no catalog yet")
+    base = git(root, "rev-parse", "HEAD")
+    subprocess.run(vs.openmodels_command() + ["store", "index", str(root)], check=True)
+    git(root, "add", ".")
+    git(root, "commit", "-q", "-m", "catalog")
+    event = {"pull_request": {"base": {"sha": base}, "number": 1}}
+    report = vs.check_store(vs.Settings(root), "pull_request", event)
+    assert report.ok, report.problems
+    assert [(c.kind, c.model, c.version) for c in report.changes] == [
+        ("new", "example-pls", "1.0.0")
+    ]
+    assert "example-pls 1.0.0" in report.inspect
+    body = vs.render(report, vs.Settings(root))
+    assert "Model store check passed" in body
+    assert (
+        "| example-pls | 1.0.0 | new | 101 features, 9000 ... 4000 | regression" in body
+    )
+    assert "passed (3 rows)" in body
+
+
+def test_out_of_date_catalog_fails_and_is_restored(tmp_path: Path) -> None:
+    root = store(tmp_path, "good")
+    path = root / vs.CATALOG_FILE
+    before = path.read_bytes()
+    stale = json.loads(before)
+    stale["description"] = "stale"
+    path.write_text(json.dumps(stale, indent=2) + "\n", "utf-8")
+    report = vs.check_store(vs.Settings(root))
+    assert any("out of date" in p for p in report.problems)
+    assert path.read_text("utf-8") != before.decode("utf-8")  # the stale file is back
+    assert json.loads(path.read_text("utf-8"))["description"] == "stale"
+
+
+def test_missing_catalog_fails_and_stays_missing(tmp_path: Path) -> None:
+    root = store(tmp_path, "good")
+    (root / vs.CATALOG_FILE).unlink()
+    report = vs.check_store(vs.Settings(root))
+    assert any("out of date" in p for p in report.problems)
+    assert not (root / vs.CATALOG_FILE).exists()
+
+
+def test_refused_function_fails_with_the_reason(tmp_path: Path) -> None:
+    root = store(tmp_path, "refused")
+    report = vs.check_store(vs.Settings(root))
+    assert not report.ok
+    assert any("os.system" in p for p in report.problems)
+    body = vs.render(report, vs.Settings(root))
+    assert "Model store check failed" in body
+    assert "os.system" in body
+    assert "Store `refused-store`: the catalog couldn't be built" in body
+    commands = vs.workflow_commands(report, vs.Settings(root))
+    assert any(c.startswith("::error file=") and "model.json" in c for c in commands)
+
+
+def test_commit_mode_pushes_the_catalog(tmp_path: Path) -> None:
+    remote = tmp_path / "remote.git"
+    git(tmp_path, "init", "-q", "--bare", "-b", "main", str(remote))
+    root = store(tmp_path, "good", repo=True)
+    git(root, "remote", "add", "origin", str(remote))
+    git(root, "push", "-q", "origin", "main")
+    (root / vs.CATALOG_FILE).unlink()
+    git(root, "commit", "-q", "-am", "drop the catalog")
+    settings = vs.Settings(root, mode="commit")
+    report = vs.check_store(settings, "push", {}, "refs/heads/main")
+    assert report.ok, report.problems
+    assert report.committed
+    log = git(remote, "log", "-1", "--format=%s %an", "main")
+    assert log == f"chore: update {vs.CATALOG_FILE} github-actions[bot]"
+
+
+def test_commit_mode_on_a_pull_request_only_checks(tmp_path: Path) -> None:
+    root = store(tmp_path, "good")
+    (root / vs.CATALOG_FILE).unlink()
+    report = vs.check_store(vs.Settings(root, mode="commit"), "pull_request", {})
+    assert any("out of date" in p for p in report.problems)
+    assert not report.committed
+
+
+# --- GitHub ----------------------------------------------------------------------------------
+
+
+class FakeGitHub:
+    def __init__(self, comments: List[Dict[str, Any]]) -> None:
+        self.comments = comments
+        self.calls: List[Tuple[str, str, Optional[Dict[str, Any]]]] = []
+
+    def __call__(
+        self, method: str, url: str, token: str, body: Optional[Dict[str, Any]] = None
+    ) -> Any:
+        assert token == "t"
+        self.calls.append((method, url, body))
+        return self.comments if method == "GET" else {}
+
+
+def test_comment_updates_its_own_comment(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeGitHub([{"id": 1, "body": "hi"}, {"id": 2, "body": vs.MARKER + "\nold"}])
+    monkeypatch.setattr(vs, "_request", fake)
+    assert vs.post_comment("new", "t", "o/r", 7) == "updated"
+    assert fake.calls[-1] == (
+        "PATCH",
+        "https://api.github.com/repos/o/r/issues/comments/2",
+        {"body": "new"},
+    )
+
+
+def test_comment_is_created_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeGitHub([{"id": 1, "body": "hi"}])
+    monkeypatch.setattr(vs, "_request", fake)
+    assert vs.post_comment("new", "t", "o/r", 7) == "created"
+    assert fake.calls[-1] == (
+        "POST",
+        "https://api.github.com/repos/o/r/issues/7/comments",
+        {"body": "new"},
+    )
+
+
+def test_main_reports_and_fails_on_problems(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = store(tmp_path, "refused")
+    event = tmp_path / "event.json"
+    event.write_text(json.dumps({"pull_request": {"number": 4}}), "utf-8")
+    summary, output = tmp_path / "summary.md", tmp_path / "output.txt"
+    posted: List[str] = []
+    monkeypatch.setattr(vs, "post_comment", lambda body, *a: posted.append(body))
+    env = {
+        "VS_DIRECTORY": str(root),
+        "VS_TOKEN": "t",
+        "GITHUB_EVENT_NAME": "pull_request",
+        "GITHUB_EVENT_PATH": str(event),
+        "GITHUB_REPOSITORY": "o/r",
+        "GITHUB_STEP_SUMMARY": str(summary),
+        "GITHUB_OUTPUT": str(output),
+        "PATH": os.environ["PATH"],
+    }
+    assert vs.main(env) == 1
+    assert "os.system" in summary.read_text("utf-8")
+    assert posted and posted[0] == summary.read_text("utf-8")
+    assert "problems=" in output.read_text("utf-8")
+    assert "Model store check failed" in capsys.readouterr().out

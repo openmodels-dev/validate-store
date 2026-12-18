@@ -1,0 +1,50 @@
+{
+  "estimator_class": "FunctionTransformer",
+  "estimator_package": "sklearn",
+  "params": {
+    "accept_sparse": false,
+    "check_inverse": true,
+    "feature_names_out": null,
+    "func": {
+      "module": "os",
+      "name": "system"
+    },
+    "inv_kw_args": null,
+    "inverse_func": null,
+    "kw_args": null,
+    "validate": false
+  },
+  "param_types": {
+    "accept_sparse": "bool",
+    "check_inverse": "bool",
+    "feature_names_out": "NoneType",
+    "func": "ufunc",
+    "inv_kw_args": "NoneType",
+    "inverse_func": "NoneType",
+    "kw_args": "NoneType",
+    "validate": "bool"
+  },
+  "param_dtypes": {},
+  "attributes": {
+    "n_features_in_": 2
+  },
+  "attribute_types": {
+    "n_features_in_": "int"
+  },
+  "attribute_dtypes": {},
+  "metadata": {
+    "producer_name": "openmodels",
+    "producer_version": "0.4.0",
+    "domain": "sklearn",
+    "domain_version": "1.9.1",
+    "packages": {
+      "sklearn": "1.9.1"
+    },
+    "openmodels_format_version": 4.2,
+    "dependency_versions": {
+      "python": "3.11.9",
+      "numpy": "2.4.6",
+      "scipy": "1.17.1"
+    }
+  }
+}

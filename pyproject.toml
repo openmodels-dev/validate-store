@@ -1,0 +1,33 @@
+# Development only: the action itself runs validate_store.py with the standard library.
+[project]
+name = "validate-store"
+version = "1.0.0"
+description = "GitHub Action that checks an openmodels model store"
+license = "MIT"
+requires-python = ">=3.11,<4.0"
+
+[tool.poetry]
+package-mode = false
+
+[tool.poetry.group.dev.dependencies]
+openmodels-hub = "^0.1.0"
+pytest = "^9.0.3"
+mypy = "^1.10.0"
+black = "^26.3.1"
+flake8 = "^7.1.1"
+flake8-print = "^5.0"
+
+[build-system]
+requires = ["poetry-core>=2.0"]
+build-backend = "poetry.core.masonry.api"
+
+[tool.black]
+target-version = ["py311"]
+
+[tool.mypy]
+strict = true
+files = ["validate_store.py", "tests"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

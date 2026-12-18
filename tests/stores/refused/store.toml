@@ -1,0 +1,9 @@
+name = "refused-store"
+description = "A store whose model names a function openmodels refuses"
+
+[owner]
+name = "validate-store tests"
+
+[models.bad-func]
+description = "FunctionTransformer that names os.system"
+license = "CC0-1.0"

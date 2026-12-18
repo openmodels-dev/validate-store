@@ -1,0 +1,76 @@
+name: CI
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: test (${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.14"]
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install poetry
+          poetry install
+
+      - name: Run tests
+        run: poetry run pytest
+
+      - name: Run type checking
+        run: poetry run mypy
+
+      - name: Check formatting
+        run: poetry run black --check validate_store.py tests
+
+      - name: Run linting
+        run: poetry run flake8 validate_store.py tests
+
+  # Run the action itself, as a store would.
+  action:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: A valid store passes
+        uses: ./
+        with:
+          directory: tests/stores/good
+          comment: "false"
+
+      - name: A store with a refused function fails
+        id: refused
+        continue-on-error: true
+        uses: ./
+        with:
+          directory: tests/stores/refused
+          comment: "false"
+
+      - name: Check the refused store failed
+        if: steps.refused.outcome != 'failure'
+        run: |
+          echo "::error::the refused store passed"
+          exit 1

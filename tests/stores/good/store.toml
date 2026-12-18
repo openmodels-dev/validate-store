@@ -1,0 +1,15 @@
+# Settings for this model store. `openmodels store index` reads this file and the files under models/,
+# and writes openmodels-store.json. Unknown keys are errors, so typos are caught.
+
+name = "my-store"                                   # the store's short name: change it
+description = "Models saved with openmodels"        # one line about the store
+
+[owner]
+name = "Your name or organization"
+url = "https://github.com/your-account"
+
+# One table per model, named like its folder under models/.
+[models.example-pls]
+description = "Example: PLS regression on synthetic NIR spectra, 9000-4000 cm-1. Replace it with your own."
+license = "CC0-1.0"                                 # an SPDX license expression
+keywords = ["example", "nir", "pls"]

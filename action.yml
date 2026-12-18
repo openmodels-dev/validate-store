@@ -1,0 +1,113 @@
+name: Validate openmodels model store
+description: Check an openmodels model store on every pull request, and comment a summary of each changed model.
+author: openmodels-dev
+branding:
+  icon: check-circle
+  color: green
+
+inputs:
+  directory:
+    description: The store's folder, relative to the repository root.
+    default: "."
+  verify:
+    description: Load each model and rerun the verification rows stored in its file.
+    default: "true"
+  packages:
+    description: >-
+      Extra packages your models need, one pip requirement per line (e.g. chemotools==0.4.4);
+      `#` starts a comment, as in a requirements file.
+    default: ""
+  estimators:
+    description: >-
+      Third-party estimator classes to register, one MODULE:ATTR per line
+      (e.g. chemotools.utils.discovery:all_estimators). Packages that declare openmodels
+      estimator plugins need nothing here.
+    default: ""
+  mode:
+    description: >-
+      check: fail if the catalog is out of date. commit: on a push, regenerate the catalog and
+      commit it (needs `contents: write`); on a pull request it behaves like check.
+    default: check
+  comment:
+    description: Comment the summary on the pull request, updating the same comment on later runs.
+    default: "true"
+  require-license:
+    description: Fail when a model has no license in store.toml.
+    default: "true"
+  warn-size-mb:
+    description: Warn when a model file committed to the repository is larger than this (MB).
+    default: "50"
+  max-verification-rows:
+    description: Fail when a model file embeds more verification rows than this.
+    default: "100"
+  openmodels-hub-version:
+    description: The openmodels-hub version to install (a pip version specifier, e.g. ==0.1.0).
+    default: "==0.1.0"
+  openmodels-version:
+    description: An openmodels version to pin (a pip version specifier, e.g. ==0.4.2). Default - the newest the client allows.
+    default: ""
+  python-version:
+    description: The Python version to run on.
+    default: "3.12"
+  token:
+    description: >-
+      Token for comments, private release assets and committing the catalog. The default
+      workflow token is enough.
+    default: ${{ github.token }}
+
+outputs:
+  problems:
+    description: The number of problems found (the step fails when it is not 0).
+    value: ${{ steps.check.outputs.problems }}
+  warnings:
+    description: The number of warnings.
+    value: ${{ steps.check.outputs.warnings }}
+  changed:
+    description: The number of model versions added or changed, compared with the base branch.
+    value: ${{ steps.check.outputs.changed }}
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v6
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Install openmodels-hub and the store's packages
+      shell: bash
+      env:
+        HUB_VERSION: ${{ inputs.openmodels-hub-version }}
+        OPENMODELS_VERSION: ${{ inputs.openmodels-version }}
+        PACKAGES: ${{ inputs.packages }}
+      run: |
+        requirements=("openmodels-hub${HUB_VERSION}")
+        if [ -n "$OPENMODELS_VERSION" ]; then
+          requirements+=("openmodels${OPENMODELS_VERSION}")
+        fi
+        while IFS= read -r line; do
+          # Comments as in a requirements file: a whole line, or after a space.
+          line="${line#"${line%%[![:space:]]*}"}"
+          case "$line" in \#*) line="" ;; esac
+          line="${line%%[[:space:]]#*}"
+          line="${line%"${line##*[![:space:]]}"}"
+          if [ -n "$line" ]; then requirements+=("$line"); fi
+        done <<< "$PACKAGES"
+        python -m pip install --quiet --disable-pip-version-check "${requirements[@]}"
+        python -m pip list --disable-pip-version-check | grep -iE '^(openmodels|openmodels-hub|scikit-learn) ' || true
+
+    - name: Check the store
+      id: check
+      shell: bash
+      env:
+        VS_DIRECTORY: ${{ inputs.directory }}
+        VS_VERIFY: ${{ inputs.verify }}
+        VS_ESTIMATORS: ${{ inputs.estimators }}
+        VS_MODE: ${{ inputs.mode }}
+        VS_COMMENT: ${{ inputs.comment }}
+        VS_REQUIRE_LICENSE: ${{ inputs.require-license }}
+        VS_WARN_SIZE_MB: ${{ inputs.warn-size-mb }}
+        VS_MAX_VERIFICATION_ROWS: ${{ inputs.max-verification-rows }}
+        VS_TOKEN: ${{ inputs.token }}
+        GITHUB_TOKEN: ${{ inputs.token }}
+      run: python "$GITHUB_ACTION_PATH/validate_store.py"
