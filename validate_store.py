@@ -27,6 +27,7 @@ MARKER = "<!-- openmodels-validate-store -->"
 GITHUB_FILE_LIMIT = 100 * 1024 * 1024  # GitHub refuses files over 100 MB
 INSPECT_LINES = 60
 OUTPUT_CHARS = 20_000
+COMMENT_CHARS = 60_000  # GitHub refuses comments over 65,536 characters
 BOT_EMAIL = "41898282+github-actions[bot]@users.noreply.github.com"
 
 Catalog = Dict[str, Any]
@@ -150,7 +151,14 @@ def _run(
 
 
 def index_args(settings: Settings) -> List[str]:
-    args = openmodels_command() + ["store", "index", str(settings.directory)]
+    # --refresh-assets: otherwise `store index` reuses an asset's entry from the
+    # committed catalog while its URL is unchanged, and the asset is never checked.
+    args = openmodels_command() + [
+        "store",
+        "index",
+        str(settings.directory),
+        "--refresh-assets",
+    ]
     if settings.verify:
         args.append("--verify")
     for spec in settings.estimators:
@@ -212,7 +220,7 @@ def is_asset(entry: Mapping[str, Any]) -> bool:
 def check_limits(
     catalog: Optional[Catalog], changes: Sequence[Change], settings: Settings
 ) -> Tuple[List[str], List[str]]:
-    """Problems and warnings from the action's own rules."""
+    """Problems and warnings from the action's own rules, for the versions in `changes`."""
     problems: List[str] = []
     warnings: List[str] = []
     if catalog is None:
@@ -293,21 +301,25 @@ def base_catalog(directory: Path, sha: str) -> Tuple[Optional[Catalog], Optional
         )
     root = Path(top.strip())
     path = (directory.resolve() / CATALOG_FILE).relative_to(root.resolve()).as_posix()
-    code, _ = _git(["cat-file", "-e", f"{sha}^{{commit}}"], root)
-    if code != 0:
+    unreadable = (
+        None,
+        f"couldn't read {path} at {sha[:12]}; changes are shown against the committed "
+        "catalog, and the limits are applied to every version",
+    )
+    commit = ["cat-file", "-e", f"{sha}^{{commit}}"]
+    if _git(commit, root)[0] != 0:
         _git(["fetch", "--quiet", "--depth=1", "origin", sha], root)
+        if _git(commit, root)[0] != 0:
+            return unreadable  # git show would say the file "does not exist" too
     code, text = _git(["show", f"{sha}:{path}"], root)
     if code != 0:
         if "does not exist" in text or "exists on disk, but not in" in text:
             return {"models": []}, None  # a new store: everything is new
-        return None, (
-            f"couldn't read {path} at {sha[:12]}; changes are shown against the "
-            "committed catalog"
-        )
+        return unreadable
     try:
         loaded: Catalog = json.loads(text)
     except ValueError:
-        return {"models": []}, None
+        return unreadable
     return loaded, None
 
 
@@ -400,32 +412,38 @@ def check_store(
         report.up_to_date = built_bytes == committed_bytes
 
     sha = base_sha(event_name, event or {})
-    previous: Optional[Catalog] = committed
+    base: Optional[Catalog] = None
     if sha:
-        loaded, note = base_catalog(directory, sha)
+        base, note = base_catalog(directory, sha)
         if note:
             report.notes.append(note)
-        if loaded is not None:
-            previous = loaded
-    report.changes = diff_catalogs(previous, report.catalog)
+    report.changes = diff_catalogs(committed if base is None else base, report.catalog)
+
+    # Without a base to compare with, every version gets the limits, not only the
+    # changed ones: otherwise a run with no base would check nothing.
+    checked = (
+        report.changes if base is not None else diff_catalogs(None, report.catalog)
+    )
+    limits, warnings = check_limits(report.catalog, checked, settings)
+    report.problems += limits
+    report.warnings += warnings
 
     if report.up_to_date is False:
         commit = settings.mode == "commit" and event_name == "push" and ref
-        if commit:
+        if commit and report.ok:
             error = commit_catalog(directory, ref)
             if error:
                 report.problems.append(f"couldn't commit {CATALOG_FILE}: {error}")
             else:
                 report.committed = True
         else:
-            report.problems.append(
-                f"{CATALOG_FILE} is out of date: run `openmodels store index` and commit it"
-            )
+            if not commit:
+                report.problems.append(
+                    f"{CATALOG_FILE} is out of date: run `openmodels store index` and "
+                    "commit it"
+                )
             _restore(catalog_path, committed_bytes)
 
-    limits, warnings = check_limits(report.catalog, report.changes, settings)
-    report.problems += limits
-    report.warnings += warnings
     report.inspect = inspect_changes(settings, report.changes)
     return report
 
@@ -441,7 +459,29 @@ def _restore(path: Path, data: Optional[bytes]) -> None:
 
 
 def _cell(text: Any) -> str:
-    return str(text).replace("|", "\\|").replace("\n", " ")
+    """Text from the store, made inert in Markdown: no tables broken, no HTML, no
+    @mentions (a zero-width joiner after each @)."""
+    return (
+        str(text)
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("|", "\\|")
+        .replace("@", "@\u200d")
+        .replace("\r", " ")
+        .replace("\n", " ")
+    )
+
+
+def _fenced(text: str) -> List[str]:
+    """A code block that the text can't close: a fence longer than its longest run of
+    backticks."""
+    longest = run = 0
+    for char in text:
+        run = run + 1 if char == "`" else 0
+        longest = max(longest, run)
+    fence = "`" * max(3, longest + 1)
+    return [f"{fence}text", text, fence]
 
 
 def _inputs(entry: Mapping[str, Any]) -> str:
@@ -476,8 +516,27 @@ def store_name(directory: Path) -> str:
     return str(name) if name else str(directory)
 
 
-def render(report: Report, settings: Settings) -> str:
-    """The pull request comment and job summary, in Markdown."""
+def render(report: Report, settings: Settings, limit: Optional[int] = None) -> str:
+    """The pull request comment and job summary, in Markdown.
+
+    With `limit`, the text is kept under that many characters: the inspect reports go
+    first, then the index output, then the end of the text.
+    """
+    body = _render(report, settings, inspect=True, output=True)
+    if limit is None or len(body) <= limit:
+        return body
+    left_out = (
+        "\n_Some details were left out to fit GitHub's comment size: "
+        "they are in the job summary._\n"
+    )
+    for inspect, output in ((False, True), (False, False)):
+        body = _render(report, settings, inspect=inspect, output=output) + left_out
+        if len(body) <= limit:
+            return body
+    return body[: limit - len(left_out)] + left_out
+
+
+def _render(report: Report, settings: Settings, inspect: bool, output: bool) -> str:
     lines = [MARKER]
     catalog = report.catalog or {}
     name = catalog.get("name") or store_name(settings.directory)
@@ -488,11 +547,14 @@ def render(report: Report, settings: Settings) -> str:
     lines.append(f"## {icon} Model store check {status}")
     lines.append("")
     if report.built:
-        line = f"Store `{name}`: {len(models)} models, {versions} versions."
+        line = f"Store **{_cell(name)}**: {len(models)} models, {versions} versions."
         if report.committed:
             line += f" {CATALOG_FILE} was regenerated and committed."
     else:
-        line = f"Store `{name}`: the catalog couldn't be built; see the problems below."
+        line = (
+            f"Store **{_cell(name)}**: the catalog couldn't be built; see the problems "
+            "below."
+        )
     lines.append(line)
     for title, items in (("Problems", report.problems), ("Warnings", report.warnings)):
         if items:
@@ -523,29 +585,24 @@ def render(report: Report, settings: Settings) -> str:
                 f"| {_size(size) if isinstance(size, int) else '-'} "
                 f"| {_verification(entry, report, settings)} |"
             )
-    for key, text in report.inspect.items():
+    for key, text in report.inspect.items() if inspect else ():
         lines += [
             "",
-            f"<details><summary><code>openmodels inspect</code>: {key}</summary>",
+            f"<details><summary><code>openmodels inspect</code>: {_cell(key)}</summary>",
             "",
-            "```text",
-            text,
-            "```",
+            *_fenced(text),
             "",
             "</details>",
         ]
     if report.notes:
         lines += ["", "### Notes", ""]
         lines += [f"- {_cell(note)}" for note in report.notes]
-    if report.output:
-        output = report.output[-OUTPUT_CHARS:]
+    if report.output and output:
         lines += [
             "",
             "<details><summary><code>openmodels store index</code> output</summary>",
             "",
-            "```text",
-            output,
-            "```",
+            *_fenced(report.output[-OUTPUT_CHARS:]),
             "",
             "</details>",
         ]
@@ -617,6 +674,26 @@ def post_comment(
     return "created"
 
 
+def comment_failure(status: int) -> str:
+    """Why GitHub refused the comment, from the HTTP status."""
+    if status in (401, 403, 404):
+        return (
+            f"couldn't comment on the pull request (HTTP {status}): the token can't "
+            "write comments. A pull request from a fork gets a read-only token; "
+            "otherwise give the job `pull-requests: write`. The summary is in the job "
+            "summary."
+        )
+    if status == 422:
+        return (
+            "GitHub refused the comment (HTTP 422), probably for its size; the summary "
+            "is in the job summary."
+        )
+    return (
+        f"couldn't comment on the pull request (HTTP {status}); the summary is in the "
+        "job summary."
+    )
+
+
 def _write(path: Optional[str], text: str) -> None:
     if path:
         with open(path, "a", encoding="utf-8") as f:
@@ -659,17 +736,18 @@ def main(env: Optional[Mapping[str, str]] = None) -> int:
         else:
             try:
                 post_comment(
-                    body,
+                    render(report, settings, COMMENT_CHARS),
                     settings.token,
                     env.get("GITHUB_REPOSITORY", ""),
                     int(number),
                     env.get("GITHUB_API_URL", "https://api.github.com"),
                 )
+            except urllib.error.HTTPError as e:
+                print(f"::warning::{_escape(comment_failure(e.code))}")
             except (urllib.error.URLError, OSError, ValueError) as e:
                 print(
                     "::warning::couldn't comment on the pull request "
-                    f"({_escape(str(e))}). A pull request from a fork gets a read-only "
-                    "token; the summary is in the job summary."
+                    f"({_escape(str(e))}); the summary is in the job summary."
                 )
     status = "passed" if report.ok else f"failed: {len(report.problems)} problem(s)"
     print(f"Model store check {status}.")

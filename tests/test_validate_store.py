@@ -4,6 +4,8 @@ import json
 import os
 import shutil
 import subprocess
+import urllib.error
+from email.message import Message
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -221,7 +223,7 @@ def test_refused_function_fails_with_the_reason(tmp_path: Path) -> None:
     body = vs.render(report, vs.Settings(root))
     assert "Model store check failed" in body
     assert "os.system" in body
-    assert "Store `refused-store`: the catalog couldn't be built" in body
+    assert "Store **refused-store**: the catalog couldn't be built" in body
     commands = vs.workflow_commands(report, vs.Settings(root))
     assert any(c.startswith("::error file=") and "model.json" in c for c in commands)
 
@@ -312,3 +314,145 @@ def test_main_reports_and_fails_on_problems(
     assert posted and posted[0] == summary.read_text("utf-8")
     assert "problems=" in output.read_text("utf-8")
     assert "Model store check failed" in capsys.readouterr().out
+
+
+# --- review fixes ----------------------------------------------------------------------------
+
+
+def with_fake_asset(root: Path) -> None:
+    """Add a release asset to store.toml and a made-up entry for it to the catalog, as a
+    contributor could commit without the asset ever existing."""
+    url = "https://127.0.0.1:9/example-pls-2.0.0/model.json"
+    toml = root / "store.toml"
+    toml.write_text(
+        toml.read_text("utf-8")
+        + f'\n[[models.example-pls.assets]]\nversion = "2.0.0"\nurl = "{url}"\n',
+        "utf-8",
+    )
+    path = root / vs.CATALOG_FILE
+    data = json.loads(path.read_text("utf-8"))
+    model = data["models"][0]
+    fake = dict(model["versions"][0], version="2.0.0", url=url)
+    model["versions"].insert(0, fake)
+    model["tags"] = {"latest": "2.0.0"}
+    path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", "utf-8")
+
+
+def test_release_assets_are_downloaded_not_taken_from_the_catalog(
+    tmp_path: Path,
+) -> None:
+    root = store(tmp_path, "good")
+    with_fake_asset(root)
+    # Without --refresh-assets, `store index` trusts the committed entry.
+    trusted = subprocess.run(
+        vs.openmodels_command() + ["store", "index", "--check", str(root)]
+    )
+    assert trusted.returncode == 0
+    assert "--refresh-assets" in vs.index_args(vs.Settings(root))
+    report = vs.check_store(vs.Settings(root))
+    assert not report.ok
+    assert any("127.0.0.1" in p for p in report.problems), report.problems
+
+
+def test_commit_mode_doesnt_commit_a_store_with_problems(tmp_path: Path) -> None:
+    remote = tmp_path / "remote.git"
+    git(tmp_path, "init", "-q", "--bare", "-b", "main", str(remote))
+    root = store(tmp_path, "good", repo=True)
+    git(root, "remote", "add", "origin", str(remote))
+    git(root, "push", "-q", "origin", "main")
+    toml = root / "store.toml"
+    toml.write_text(toml.read_text("utf-8").replace('license = "CC0-1.0"', ""), "utf-8")
+    git(root, "commit", "-q", "-am", "drop the license")
+    head = git(root, "rev-parse", "HEAD")
+    before = (root / vs.CATALOG_FILE).read_bytes()
+    report = vs.check_store(
+        vs.Settings(root, mode="commit"), "push", {}, "refs/heads/main"
+    )
+    assert any("no license" in p for p in report.problems)
+    assert not report.committed
+    assert git(root, "rev-parse", "HEAD") == head
+    assert git(remote, "log", "-1", "--format=%s", "main") == "store"
+    assert (root / vs.CATALOG_FILE).read_bytes() == before
+
+
+def test_limits_apply_to_every_version_without_a_base(tmp_path: Path) -> None:
+    root = store(tmp_path, "good", repo=True)
+    settings = vs.Settings(root, max_verification_rows=1)
+    # No event, or a base that can't be read: the unchanged model is still checked.
+    for event_name, event in (
+        ("workflow_dispatch", {}),
+        ("pull_request", {"pull_request": {"base": {"sha": "f" * 40}}}),
+    ):
+        report = vs.check_store(settings, event_name, event)
+        assert report.changes == []
+        assert any("3 verification rows" in p for p in report.problems), event_name
+    # With a base, only what changed is checked.
+    head = git(root, "rev-parse", "HEAD")
+    event = {"pull_request": {"base": {"sha": head}}}
+    assert vs.check_store(settings, "pull_request", event).ok
+
+
+def big_report(versions: int) -> vs.Report:
+    report = vs.Report(built=True, output="x" * vs.OUTPUT_CHARS)
+    report.catalog = catalog(*(entry(f"{i}.0.0") for i in range(versions)))
+    report.changes = vs.diff_catalogs(None, report.catalog)
+    report.inspect = {
+        f"m {i}.0.0": "\n".join("y" * 80 for _ in range(vs.INSPECT_LINES))
+        for i in range(versions)
+    }
+    return report
+
+
+def test_comment_is_kept_under_githubs_size_limit() -> None:
+    report = big_report(30)
+    settings = vs.Settings(Path("."))
+    full = vs.render(report, settings)
+    assert len(full) > 65_536
+    comment = vs.render(report, settings, vs.COMMENT_CHARS)
+    assert len(comment) <= vs.COMMENT_CHARS
+    assert "| m | 29.0.0 | new |" in comment
+    assert "left out to fit GitHub's comment size" in comment
+    assert vs.render(big_report(1), settings, vs.COMMENT_CHARS) == vs.render(
+        big_report(1), settings
+    )
+
+
+def test_a_refused_comment_gets_its_own_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = store(tmp_path, "good")
+    event = tmp_path / "event.json"
+    event.write_text(json.dumps({"pull_request": {"number": 4}}), "utf-8")
+
+    def refuse(*args: Any) -> str:
+        raise urllib.error.HTTPError("u", 422, "Unprocessable", Message(), None)
+
+    monkeypatch.setattr(vs, "post_comment", refuse)
+    env = {
+        "VS_DIRECTORY": str(root),
+        "VS_TOKEN": "t",
+        "GITHUB_EVENT_NAME": "pull_request",
+        "GITHUB_EVENT_PATH": str(event),
+        "PATH": os.environ["PATH"],
+    }
+    assert vs.main(env) == 0
+    out = capsys.readouterr().out
+    assert "HTTP 422" in out and "size" in out
+    assert "fork" not in out
+    assert "fork" in vs.comment_failure(403)
+
+
+def test_store_text_cant_mention_people_or_break_the_layout() -> None:
+    report = vs.Report(
+        problems=["models/@org-team: names are lowercase <b>bold</b> | cell"],
+        inspect={"m 1.0.0": "before\n```\n# Heading\n````\nafter"},
+        built=True,
+    )
+    report.catalog = catalog(entry())
+    report.changes = vs.diff_catalogs(None, report.catalog)
+    body = vs.render(report, vs.Settings(Path(".")))
+    assert "@org-team" not in body
+    assert "@\u200dorg-team" in body
+    assert "<b>" not in body and "&lt;b&gt;" in body
+    assert "\\| cell" in body
+    assert "`````text\nbefore\n```\n# Heading\n````\nafter\n`````" in body
