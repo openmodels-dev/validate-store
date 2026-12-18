@@ -269,7 +269,10 @@ class FakeGitHub:
 
 
 def test_comment_updates_its_own_comment(monkeypatch: pytest.MonkeyPatch) -> None:
-    fake = FakeGitHub([{"id": 1, "body": "hi"}, {"id": 2, "body": vs.MARKER + "\nold"}])
+    bot = {"login": vs.BOT_LOGIN, "type": "Bot"}
+    fake = FakeGitHub(
+        [{"id": 1, "body": "hi"}, {"id": 2, "body": vs.MARKER + "\nold", "user": bot}]
+    )
     monkeypatch.setattr(vs, "_request", fake)
     assert vs.post_comment("new", "t", "o/r", 7) == "updated"
     assert fake.calls[-1] == (
@@ -411,7 +414,7 @@ def test_comment_is_kept_under_githubs_size_limit() -> None:
     comment = vs.render(report, settings, vs.COMMENT_CHARS)
     assert len(comment) <= vs.COMMENT_CHARS
     assert "| m | 29.0.0 | new |" in comment
-    assert "left out to fit GitHub's comment size" in comment
+    assert "left out to fit GitHub's size limit" in comment
     assert vs.render(big_report(1), settings, vs.COMMENT_CHARS) == vs.render(
         big_report(1), settings
     )
@@ -456,3 +459,116 @@ def test_store_text_cant_mention_people_or_break_the_layout() -> None:
     assert "<b>" not in body and "&lt;b&gt;" in body
     assert "\\| cell" in body
     assert "`````text\nbefore\n```\n# Heading\n````\nafter\n`````" in body
+
+
+# --- final review fixes ----------------------------------------------------------------------
+
+
+def test_log_output_cant_run_workflow_commands(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    report = vs.Report(
+        output="problem: x\n::error file=a::forged\n::stop-commands::x",
+        inspect={"m 1.0.0": "::add-mask::secret"},
+    )
+    vs.print_log(report)
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0].startswith("::stop-commands::")
+    token = lines[0][len("::stop-commands::") :]
+    assert len(token) == 32 and lines[-1] == f"::{token}::"
+    assert "::error file=a::forged" in lines[1:-1]
+    assert "::add-mask::secret" in lines[1:-1]
+
+
+def test_comment_ignores_a_pasted_marker(monkeypatch: pytest.MonkeyPatch) -> None:
+    impostor = {"id": 1, "body": vs.MARKER, "user": {"login": "someone"}}
+    ours = {"id": 2, "body": vs.MARKER, "user": {"login": vs.BOT_LOGIN}}
+    fake = FakeGitHub([impostor, ours])
+    monkeypatch.setattr(vs, "_request", fake)
+    assert vs.post_comment("new", "t", "o/r", 7) == "updated"
+    assert fake.calls[-1][1].endswith("/issues/comments/2")
+    fake = FakeGitHub([impostor])
+    monkeypatch.setattr(vs, "_request", fake)
+    assert vs.post_comment("new", "t", "o/r", 7) == "created"
+
+
+def test_commit_mode_never_pushes_to_a_tag(tmp_path: Path) -> None:
+    root = store(tmp_path, "good", repo=True)
+    (root / vs.CATALOG_FILE).unlink()
+    head = git(root, "rev-parse", "HEAD")
+    report = vs.check_store(
+        vs.Settings(root, mode="commit"), "push", {}, "refs/tags/v1.0.0"
+    )
+    assert any("out of date" in p for p in report.problems)
+    assert not report.committed
+    assert git(root, "rev-parse", "HEAD") == head
+    assert not (root / vs.CATALOG_FILE).exists()
+
+
+def test_a_malformed_committed_catalog_is_reported_not_crashed_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = store(tmp_path, "refused")
+    bad_entry = {
+        "version": "1.0.0",
+        "signature": {"inputs": {"n_features": 2, "axis": {"first": "9000"}}},
+        "verification": "many",
+        "size": "big",
+    }
+    malformed = {
+        "name": "refused-store",
+        "models": [
+            {"name": "bad-func", "versions": [bad_entry, "junk"]},
+            {"name": "other", "versions": "none"},
+            5,
+        ],
+    }
+    (root / vs.CATALOG_FILE).write_text(json.dumps(malformed), "utf-8")
+    report = vs.check_store(vs.Settings(root))
+    assert not report.ok and not report.built
+    # As if the base had none of it, so the table draws the malformed entry.
+    report.changes = vs.diff_catalogs(None, report.catalog)
+    body = vs.render(report, vs.Settings(root))
+    assert "| bad-func | 1.0.0 | new | 2 features | - | - | no rows |" in body
+    summary = tmp_path / "summary.md"
+    monkeypatch.setattr(vs, "check_store", lambda *a: report)
+    env = {"VS_DIRECTORY": str(root), "GITHUB_STEP_SUMMARY": str(summary)}
+    assert vs.main(env) == 1
+    assert "os.system" in summary.read_text("utf-8")
+
+
+def test_job_summary_is_kept_under_githubs_size_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    report = big_report(300)
+    assert len(vs.render(report, vs.Settings(Path(".")))) > vs.SUMMARY_CHARS
+    monkeypatch.setattr(vs, "check_store", lambda *a: report)
+    posted: List[str] = []
+    monkeypatch.setattr(vs, "post_comment", lambda body, *a: posted.append(body))
+    event = tmp_path / "event.json"
+    event.write_text(json.dumps({"pull_request": {"number": 4}}), "utf-8")
+    summary = tmp_path / "summary.md"
+    env = {
+        "VS_TOKEN": "t",
+        "GITHUB_EVENT_NAME": "pull_request",
+        "GITHUB_EVENT_PATH": str(event),
+        "GITHUB_STEP_SUMMARY": str(summary),
+    }
+    vs.main(env)
+    text = summary.read_text("utf-8")
+    assert len(text) <= vs.SUMMARY_CHARS
+    assert "they are in the job log" in text
+    # The summary was cut too, so the comment can't send readers there.
+    assert "they are in the job log" in posted[0]
+    assert len(posted[0]) <= vs.COMMENT_CHARS
+
+
+def test_docs_say_commit_mode_pushes_with_checkouts_credentials() -> None:
+    root = Path(__file__).parent.parent
+    action = (root / "action.yml").read_text("utf-8")
+    readme = (root / "README.md").read_text("utf-8")
+    assert "pushes with the credentials actions/checkout set up" in action
+    assert "pushed with the credentials `actions/checkout` set up" in readme
+    assert "private release assets and `mode: commit`" not in readme
+    # And the code agrees: the push has no token of its own.
+    assert "VS_TOKEN" not in vs.commit_catalog.__code__.co_names

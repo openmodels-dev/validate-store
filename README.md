@@ -49,7 +49,9 @@ Packages that declare openmodels estimator plugins are found on their own; for o
 `estimators`.
 
 To have the catalog regenerated and committed on `main` instead of failing there, use `mode: commit` on
-pushes and give the job `contents: write`. Pull requests are still only checked.
+pushes to a branch and give the job `contents: write`. Pull requests and tags are still only checked. The
+commit is pushed with the credentials `actions/checkout` set up: if `main` is protected, pass a token that
+may push to it as checkout's `token`.
 
 ## Inputs
 
@@ -67,7 +69,7 @@ pushes and give the job `contents: write`. Pull requests are still only checked.
 | `openmodels-hub-version` | `==0.1.0` | The openmodels-hub version to install, as a pip specifier. |
 | `openmodels-version` | | An openmodels version to pin, as a pip specifier. |
 | `python-version` | `3.12` | The Python version to run on. |
-| `token` | `github.token` | Used for the comment, private release assets and `mode: commit`. |
+| `token` | `github.token` | Used for the comment and private release assets. `mode: commit` pushes with `actions/checkout`'s credentials instead. |
 
 Outputs: `problems`, `warnings` and `changed` (model versions added or changed).
 

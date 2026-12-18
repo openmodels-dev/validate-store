@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import shutil
 import subprocess
 import sys
@@ -28,6 +29,8 @@ GITHUB_FILE_LIMIT = 100 * 1024 * 1024  # GitHub refuses files over 100 MB
 INSPECT_LINES = 60
 OUTPUT_CHARS = 20_000
 COMMENT_CHARS = 60_000  # GitHub refuses comments over 65,536 characters
+SUMMARY_CHARS = 1_000_000  # and step summaries over 1 MiB
+BOT_LOGIN = "github-actions[bot]"
 BOT_EMAIL = "41898282+github-actions[bot]@users.noreply.github.com"
 
 Catalog = Dict[str, Any]
@@ -251,7 +254,7 @@ def check_limits(
                     f"{where}: {_size(size)} in the repository; large files are better "
                     "published as release assets"
                 )
-        rows = (entry.get("verification") or {}).get("rows")
+        rows = _dict(entry.get("verification")).get("rows")
         if isinstance(rows, int) and rows > settings.max_verification_rows:
             problems.append(
                 f"{where}: {rows} verification rows, more than the "
@@ -317,10 +320,10 @@ def base_catalog(directory: Path, sha: str) -> Tuple[Optional[Catalog], Optional
             return {"models": []}, None  # a new store: everything is new
         return unreadable
     try:
-        loaded: Catalog = json.loads(text)
+        loaded = well_formed(json.loads(text))
     except ValueError:
-        return unreadable
-    return loaded, None
+        loaded = None
+    return (loaded, None) if loaded is not None else unreadable
 
 
 def commit_catalog(directory: Path, ref: str) -> Optional[str]:
@@ -357,10 +360,30 @@ def _load(data: Optional[bytes]) -> Optional[Catalog]:
     if data is None:
         return None
     try:
-        loaded: Catalog = json.loads(data)
+        return well_formed(json.loads(data))
     except ValueError:
         return None
-    return loaded
+
+
+def _dict(value: Any) -> Dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def well_formed(loaded: Any) -> Optional[Catalog]:
+    """The catalog with only the parts shaped as the format says: a committed catalog
+    is whatever the pull request put there, and may not be valid."""
+    if not isinstance(loaded, dict):
+        return None
+    models = []
+    for model in loaded.get("models") or []:
+        if not isinstance(model, dict):
+            continue
+        versions = model.get("versions")
+        versions = versions if isinstance(versions, list) else []
+        models.append(
+            dict(model, versions=[v for v in versions if isinstance(v, dict)])
+        )
+    return dict(loaded, models=models)
 
 
 def inspect_changes(settings: Settings, changes: Sequence[Change]) -> Dict[str, str]:
@@ -429,7 +452,11 @@ def check_store(
     report.warnings += warnings
 
     if report.up_to_date is False:
-        commit = settings.mode == "commit" and event_name == "push" and ref
+        commit = (
+            settings.mode == "commit"
+            and event_name == "push"
+            and ref.startswith("refs/heads/")
+        )
         if commit and report.ok:
             error = commit_catalog(directory, ref)
             if error:
@@ -485,17 +512,21 @@ def _fenced(text: str) -> List[str]:
 
 
 def _inputs(entry: Mapping[str, Any]) -> str:
-    inputs = (entry.get("signature") or {}).get("inputs") or {}
+    inputs = _dict(_dict(entry.get("signature")).get("inputs"))
     n = inputs.get("n_features")
     text = f"{n} features" if n is not None else "-"
-    axis = inputs.get("axis")
-    if isinstance(axis, dict):
-        text += f", {axis.get('first'):g} ... {axis.get('last'):g}"
+    axis = _dict(inputs.get("axis"))
+    first, last = axis.get("first"), axis.get("last")
+    numbers = all(
+        isinstance(v, (int, float)) and not isinstance(v, bool) for v in (first, last)
+    )
+    if numbers:
+        text += f", {first:g} ... {last:g}"
     return text
 
 
 def _verification(entry: Mapping[str, Any], report: Report, settings: Settings) -> str:
-    rows = (entry.get("verification") or {}).get("rows")
+    rows = _dict(entry.get("verification")).get("rows")
     if not rows:
         return "no rows"
     url = str(entry.get("url", ""))
@@ -516,18 +547,24 @@ def store_name(directory: Path) -> str:
     return str(name) if name else str(directory)
 
 
-def render(report: Report, settings: Settings, limit: Optional[int] = None) -> str:
+def render(
+    report: Report,
+    settings: Settings,
+    limit: Optional[int] = None,
+    elsewhere: str = "the job log",
+) -> str:
     """The pull request comment and job summary, in Markdown.
 
     With `limit`, the text is kept under that many characters: the inspect reports go
-    first, then the index output, then the end of the text.
+    first, then the index output, then the end of the text; a line says they are in
+    `elsewhere`.
     """
     body = _render(report, settings, inspect=True, output=True)
     if limit is None or len(body) <= limit:
         return body
     left_out = (
-        "\n_Some details were left out to fit GitHub's comment size: "
-        "they are in the job summary._\n"
+        "\n_Some details were left out to fit GitHub's size limit: they are in "
+        f"{elsewhere}._\n"
     )
     for inspect, output in ((False, True), (False, False)):
         body = _render(report, settings, inspect=inspect, output=output) + left_out
@@ -576,7 +613,7 @@ def _render(report: Report, settings: Settings, inspect: bool, output: bool) -> 
                     "| | | | |"
                 )
                 continue
-            outputs = (entry.get("signature") or {}).get("outputs") or {}
+            outputs = _dict(_dict(entry.get("signature")).get("outputs"))
             size = entry.get("size")
             where = " (release asset)" if is_asset(entry) else ""
             lines.append(
@@ -656,14 +693,18 @@ def post_comment(
     number: int,
     api: str = "https://api.github.com",
 ) -> str:
-    """Create the action's comment on a pull request, or update the one it made before."""
+    """Create the action's comment on a pull request, or update the one it made before.
+
+    Only a comment by the workflow's bot counts: anyone can paste the marker.
+    """
     base = f"{api.rstrip('/')}/repos/{repository}/issues"
     for page in range(1, 11):
         comments = _request(
             "GET", f"{base}/{number}/comments?per_page=100&page={page}", token
         )
         for comment in comments or []:
-            if MARKER in (comment.get("body") or ""):
+            author = _dict(comment.get("user")).get("login")
+            if author == BOT_LOGIN and MARKER in (comment.get("body") or ""):
                 _request(
                     "PATCH", f"{base}/comments/{comment['id']}", token, {"body": body}
                 )
@@ -700,6 +741,18 @@ def _write(path: Optional[str], text: str) -> None:
             f.write(text)
 
 
+def print_log(report: Report) -> None:
+    """The index output and inspect reports, in the job log with workflow commands off:
+    they hold text from the store, and a line in them starting with `::` must not run.
+    """
+    token = secrets.token_hex(16)
+    print(f"::stop-commands::{token}")
+    print(report.output)
+    for key, text in report.inspect.items():
+        print(f"\n--- openmodels inspect: {key}\n{text}")
+    print(f"::{token}::")
+
+
 def main(env: Optional[Mapping[str, str]] = None) -> int:
     env = os.environ if env is None else env
     try:
@@ -717,11 +770,12 @@ def main(env: Optional[Mapping[str, str]] = None) -> int:
     ref = env.get("GITHUB_REF", "")
 
     report = check_store(settings, event_name, event, ref)
-    body = render(report, settings)
-    print(report.output)
+    summary = render(report, settings, SUMMARY_CHARS, "the job log")
+    whole = summary == render(report, settings)
+    print_log(report)
     for command in workflow_commands(report, settings):
         print(command)
-    _write(env.get("GITHUB_STEP_SUMMARY"), body)
+    _write(env.get("GITHUB_STEP_SUMMARY"), summary)
     _write(
         env.get("GITHUB_OUTPUT"),
         f"problems={len(report.problems)}\n"
@@ -736,7 +790,12 @@ def main(env: Optional[Mapping[str, str]] = None) -> int:
         else:
             try:
                 post_comment(
-                    render(report, settings, COMMENT_CHARS),
+                    render(
+                        report,
+                        settings,
+                        COMMENT_CHARS,
+                        "the job summary" if whole else "the job log",
+                    ),
                     settings.token,
                     env.get("GITHUB_REPOSITORY", ""),
                     int(number),
