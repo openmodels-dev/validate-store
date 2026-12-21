@@ -1,7 +1,0 @@
-[flake8]
-max-line-length = 200
-extend-ignore = E203, W503
-max-complexity = 15
-# flake8-print: no leftover print() calls; the script prints workflow commands on purpose.
-per-file-ignores =
-    validate_store.py: T201
