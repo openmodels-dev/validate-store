@@ -37,6 +37,7 @@ permissions:
 jobs:
   validate:
     runs-on: ubuntu-latest
+    timeout-minutes: 20   # stops a model that hangs while it is verified
     steps:
       - uses: actions/checkout@v6
       - uses: openmodels-dev/validate-store@v1
@@ -44,6 +45,10 @@ jobs:
 
 Run it on `pull_request`, not `pull_request_target`: the check reads the files in the pull request, and should
 do so without write access to the repository.
+
+On `pull_request`, GitHub runs the workflow as the pull request has it, so a pull request can change what the
+check does. A green check means something only if the pull request doesn't change `.github/` or add Python
+files: look at those changes before you trust it.
 
 ## Models that need other packages
 
